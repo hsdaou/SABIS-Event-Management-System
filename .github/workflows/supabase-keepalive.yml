@@ -2,8 +2,8 @@ name: Supabase Keep-Alive Ping
 
 on:
   schedule:
-    # Runs twice a week: every Monday and Thursday at 08:00 UTC (12:00 PM UAE)
-    - cron: '0 8 * * 1,4'
+    # Runs 3 times a week (Mon, Wed, Fri at 08:00 UTC / 12:00 PM UAE) — well under Supabase's 7-day idle pause threshold
+    - cron: '0 8 * * 1,3,5'
   workflow_dispatch:
 
 jobs:
@@ -13,6 +13,13 @@ jobs:
       - name: Ping Supabase via Vercel Keep-Alive Endpoint
         run: |
           echo "Pinging SABIS Event Management System keep-alive endpoint..."
-          RESPONSE=$(curl -fsSL -w "\nHTTP_STATUS:%{http_code}" "https://sabis-event-management-system.vercel.app/api/keepalive")
-          echo "$RESPONSE"
-          echo "$RESPONSE" | grep -q '"ok":true' || (echo "Keep-alive ping returned non-ok status" && exit 1)
+          RAW=$(curl -sS -w "\nHTTP_STATUS:%{http_code}" "https://sabis-event-management-system.vercel.app/api/keepalive")
+          HTTP_STATUS=$(echo "$RAW" | tail -n1 | sed 's/HTTP_STATUS://')
+          BODY=$(echo "$RAW" | sed '$d')
+          echo "HTTP Status: $HTTP_STATUS"
+          echo "Response: $BODY"
+          if [ "$HTTP_STATUS" != "200" ]; then
+            echo "Keep-alive ping failed with HTTP $HTTP_STATUS"
+            exit 1
+          fi
+          echo "$BODY" | grep -q '"ok":true' || (echo "Keep-alive ping returned non-ok payload" && exit 1)
