@@ -83,28 +83,44 @@ export default async function handler(_req: IncomingMessage, res: ServerResponse
       return;
     }
 
-    // 2. If Vercel Marketplace also attached a separate SUPABASE_URL project, ping its PostgREST root
-    //    (works even on an empty database without an `events` table) so it stays awake too.
+    // 2. If Vercel Marketplace also attached a separate SUPABASE_URL project, wake both its
+    //    PostgREST/Postgres engine and Auth service so it never hits the 7-day idle pause either.
     const secondaryUrl = normalizeUrl(process.env.SUPABASE_URL);
     const secondaryKey = (
+      process.env.SUPABASE_SERVICE_ROLE_KEY ||
+      process.env.SUPABASE_SECRET_KEY ||
       process.env.SUPABASE_ANON_KEY ||
       process.env.SUPABASE_PUBLISHABLE_KEY ||
       process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
+      process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
       ''
     ).trim();
 
-    let secondary: { projectHost: string; ok: boolean; status?: number; error?: string } | undefined;
+    let secondary:
+      | { projectHost: string; ok: boolean; authStatus?: number; restCode?: string | null; error?: string }
+      | undefined;
     if (secondaryUrl && secondaryKey && secondaryUrl !== primaryUrl) {
       const secHost = getHost(secondaryUrl);
       try {
-        const secRes = await fetch(`${secondaryUrl}/rest/v1/`, {
+        const secClient = createClient(secondaryUrl, secondaryKey, {
+          auth: {
+            persistSession: false,
+            autoRefreshToken: false,
+            detectSessionInUrl: false,
+          },
+        });
+        // Queries PostgREST -> PostgreSQL schema catalog even if the project has no user tables yet
+        const restProbe = await secClient.from('events').select('id').limit(1);
+        const authRes = await fetch(`${secondaryUrl}/auth/v1/settings`, {
           method: 'GET',
           headers: buildRestHeaders(secondaryKey),
         });
+        const restReachedDb = !restProbe.error || restProbe.error.code === 'PGRST205';
         secondary = {
           projectHost: secHost,
-          ok: secRes.ok,
-          status: secRes.status,
+          ok: authRes.ok || restReachedDb,
+          authStatus: authRes.status,
+          restCode: restProbe.error?.code || 'OK',
         };
       } catch (secErr) {
         secondary = {
