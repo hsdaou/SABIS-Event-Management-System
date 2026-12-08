@@ -57,8 +57,8 @@ const RootRedirect: React.FC = () => {
 };
 
 const LoginGuard: React.FC = () => {
-  const { session } = useEvent();
-  if (session) {
+  const { session, passwordRecoveryMode } = useEvent();
+  if (session && !passwordRecoveryMode) {
     return <Navigate to={roleHomePath(session.role)} replace />;
   }
   return <LoginPage />;
@@ -94,6 +94,7 @@ export const App: React.FC = () => {
           <Route path="/" element={<RootRedirect />} />
           <Route path="/register" element={<InvitationPage />} />
           <Route path="/login" element={<LoginGuard />} />
+          <Route path="/reset-password" element={<LoginPage />} />
 
           <Route
             path="/control"

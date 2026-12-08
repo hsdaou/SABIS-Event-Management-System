@@ -29,6 +29,28 @@ import type {
 
 const LOCAL_STATE_KEY = 'sabis_ems_state_v3';
 const LOCAL_SESSION_KEY = 'sabis_ems_session_v2';
+const LOCAL_PASSWORDS_KEY = 'sabis_ems_local_passwords_v1';
+
+function loadLocalPasswords(): Record<string, string> {
+  try {
+    const raw = localStorage.getItem(LOCAL_PASSWORDS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, string>;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveLocalPassword(email: string, password: string): void {
+  try {
+    const current = loadLocalPasswords();
+    current[email.trim().toLowerCase()] = password;
+    localStorage.setItem(LOCAL_PASSWORDS_KEY, JSON.stringify(current));
+  } catch {
+    // ignore storage quota errors
+  }
+}
 
 export interface CreateRegistrationInput {
   eventId?: string;
@@ -99,6 +121,8 @@ interface EventContextValue {
   // Global auth & users
   authorizedUsers: AuthorizedUser[];
   session: AuthSession | null;
+  passwordRecoveryMode: boolean;
+  clearPasswordRecoveryMode: () => void;
   audioMuted: boolean;
   toast: ToastMessage | null;
   showToast: (text: string, tone?: ToastMessage['tone']) => void;
@@ -108,6 +132,24 @@ interface EventContextValue {
   loginWithEmail: (
     email: string,
     password?: string
+  ) => Promise<{ ok: boolean; error?: string; role?: UserRole }>;
+  createUserPassword: (
+    email: string,
+    password: string
+  ) => Promise<{
+    ok: boolean;
+    error?: string;
+    alreadyExists?: boolean;
+    needsVerification?: boolean;
+    signedIn?: boolean;
+    role?: UserRole;
+    message?: string;
+  }>;
+  sendPasswordReset: (
+    email: string
+  ) => Promise<{ ok: boolean; error?: string; message?: string; localRecovery?: boolean }>;
+  updateUserPassword: (
+    newPassword: string
   ) => Promise<{ ok: boolean; error?: string; role?: UserRole }>;
   sendMagicLink: (email: string) => Promise<{ ok: boolean; error?: string }>;
   logout: () => Promise<void>;
@@ -364,7 +406,26 @@ export const EventProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [session, setSession] = useState<AuthSession | null>(() =>
     isSupabaseConfigured ? null : loadLocalSession()
   );
+  const [passwordRecoveryMode, setPasswordRecoveryMode] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    const hash = window.location.hash || '';
+    const search = window.location.search || '';
+    return (
+      hash.includes('type=recovery') ||
+      search.includes('type=recovery') ||
+      search.includes('mode=recovery')
+    );
+  });
+  const [localRecoveryEmail, setLocalRecoveryEmail] = useState<string>('');
   const [toast, setToast] = useState<ToastMessage | null>(null);
+
+  const clearPasswordRecoveryMode = useCallback(() => {
+    setPasswordRecoveryMode(false);
+    setLocalRecoveryEmail('');
+    if (typeof window !== 'undefined' && (window.location.hash.includes('recovery') || window.location.search.includes('recovery'))) {
+      window.history.replaceState(null, '', window.location.pathname);
+    }
+  }, []);
 
   const showToast = useCallback((text: string, tone: ToastMessage['tone'] = 'info') => {
     const id = Date.now();
@@ -701,7 +762,10 @@ export const EventProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     if (!client) return;
     syncSupabaseSession().then(() => fetchSupabaseData());
 
-    const { data: authSub } = client.auth.onAuthStateChange(() => {
+    const { data: authSub } = client.auth.onAuthStateChange((event) => {
+      if (event === 'PASSWORD_RECOVERY') {
+        setPasswordRecoveryMode(true);
+      }
       syncSupabaseSession().then(() => fetchSupabaseData());
     });
 
@@ -788,6 +852,16 @@ export const EventProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             'Email not found in the authorized access list. Ask a Control Dashboard Admin to add this email.',
         };
       }
+      if (password !== undefined) {
+        const localPasswords = loadLocalPasswords();
+        const savedPass = localPasswords[email];
+        if (savedPass && password !== savedPass) {
+          return {
+            ok: false,
+            error: 'Incorrect password. Try again or use "Forgot password?" to reset it.',
+          };
+        }
+      }
       const nextSession: AuthSession = {
         email: matched.email,
         fullName: matched.fullName || matched.email,
@@ -800,6 +874,235 @@ export const EventProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       return { ok: true, role: matched.role };
     },
     [authorizedUsers, fetchSupabaseData]
+  );
+
+  // Helper: check if an email is authorized before allowing self-service password creation/reset
+  const checkSupabaseEmailAuthorized = useCallback(async (email: string): Promise<'authorized' | 'unauthorized' | 'unknown'> => {
+    if (!supabase) return 'unknown';
+    const defaultControlEmail = (import.meta.env.VITE_DEFAULT_CONTROL_EMAIL || '').trim().toLowerCase();
+    if (defaultControlEmail && email === defaultControlEmail) return 'authorized';
+    try {
+      const { data, error } = await supabase.rpc('is_email_authorized', { p_email: email });
+      if (error) return 'unknown'; // RPC not migrated yet — fall back to post-auth RLS check
+      return data === true ? 'authorized' : 'unauthorized';
+    } catch {
+      return 'unknown';
+    }
+  }, []);
+
+  const createUserPassword = useCallback(
+    async (emailRaw: string, password: string) => {
+      const email = emailRaw.trim().toLowerCase();
+      if (!email) return { ok: false, error: 'Please enter your registered email address.' };
+      if (!password || password.length < 8) {
+        return { ok: false, error: 'Password must be at least 8 characters long.' };
+      }
+
+      if (supabase) {
+        const authCheck = await checkSupabaseEmailAuthorized(email);
+        if (authCheck === 'unauthorized') {
+          return {
+            ok: false,
+            error:
+              'This email is not in the authorized access list. Please ask a Control Dashboard Administrator to authorize your email first.',
+          };
+        }
+
+        const { data, error } = await supabase.auth.signUp({
+          email,
+          password,
+          options: {
+            emailRedirectTo: `${window.location.origin}/login`,
+          },
+        });
+
+        if (error) {
+          const msgLower = error.message.toLowerCase();
+          if (msgLower.includes('already registered') || msgLower.includes('already exists')) {
+            return {
+              ok: false,
+              alreadyExists: true,
+              error:
+                'An account already exists for this email. Use "Forgot Password?" to create a new password via email.',
+            };
+          }
+          return { ok: false, error: error.message };
+        }
+
+        // Supabase returns empty identities array when an account already exists (with email-enum protection on)
+        if (data.user && Array.isArray(data.user.identities) && data.user.identities.length === 0) {
+          return {
+            ok: false,
+            alreadyExists: true,
+            error:
+              'An account already exists for this email (e.g., from a previous password or Magic Link login). Use "Forgot Password?" to set a new password.',
+          };
+        }
+
+        if (data.session) {
+          const { data: authRow } = await supabase
+            .from('authorized_users')
+            .select('*')
+            .ilike('email', email)
+            .eq('active', true)
+            .maybeSingle();
+
+          const defaultControlEmail = (import.meta.env.VITE_DEFAULT_CONTROL_EMAIL || '').trim().toLowerCase();
+          const resolvedRole: UserRole | null = authRow
+            ? (authRow.role as UserRole)
+            : defaultControlEmail && email === defaultControlEmail
+            ? 'control'
+            : null;
+
+          if (!resolvedRole) {
+            await supabase.auth.signOut();
+            return {
+              ok: false,
+              error: 'Your email is not registered in the Control Dashboard access list.',
+            };
+          }
+
+          setSession({
+            email,
+            fullName: authRow?.full_name || email,
+            role: resolvedRole,
+            allowedEventIds: Array.isArray(authRow?.allowed_event_ids)
+              ? (authRow.allowed_event_ids as string[])
+              : [],
+            isSupabaseAuth: true,
+          });
+          await fetchSupabaseData();
+          return {
+            ok: true,
+            signedIn: true,
+            role: resolvedRole,
+            message: 'Your password has been created and you are now signed in!',
+          };
+        }
+
+        return {
+          ok: true,
+          needsVerification: true,
+          message: `Password created! Please check your inbox (${email}) and click the confirmation link, then sign in with your new password.`,
+        };
+      }
+
+      // Local Preview Mode
+      const matched = authorizedUsers.find(
+        (u) => u.email.toLowerCase() === email && u.active
+      );
+      if (!matched) {
+        return {
+          ok: false,
+          error:
+            'Email not found in the authorized access list. Ask a Control Dashboard Admin to add this email first.',
+        };
+      }
+      saveLocalPassword(email, password);
+      const nextSession: AuthSession = {
+        email: matched.email,
+        fullName: matched.fullName || matched.email,
+        role: matched.role,
+        allowedEventIds: matched.allowedEventIds || [],
+        isSupabaseAuth: false,
+      };
+      setSession(nextSession);
+      localStorage.setItem(LOCAL_SESSION_KEY, JSON.stringify(nextSession));
+      return {
+        ok: true,
+        signedIn: true,
+        role: matched.role,
+        message: 'Password created! You are now signed in.',
+      };
+    },
+    [authorizedUsers, checkSupabaseEmailAuthorized, fetchSupabaseData]
+  );
+
+  const sendPasswordReset = useCallback(
+    async (emailRaw: string) => {
+      const email = emailRaw.trim().toLowerCase();
+      if (!email) return { ok: false, error: 'Please enter your registered email address.' };
+
+      if (supabase) {
+        const authCheck = await checkSupabaseEmailAuthorized(email);
+        if (authCheck === 'unauthorized') {
+          return {
+            ok: false,
+            error:
+              'This email is not in the authorized access list. Please ask a Control Dashboard Administrator to verify your access.',
+          };
+        }
+
+        const { error } = await supabase.auth.resetPasswordForEmail(email, {
+          redirectTo: `${window.location.origin}/login`,
+        });
+        if (error) return { ok: false, error: error.message };
+        return {
+          ok: true,
+          message: `Password reset link sent to ${email}. Click the link in your email to choose a new password.`,
+        };
+      }
+
+      // Local Preview Mode
+      const matched = authorizedUsers.find(
+        (u) => u.email.toLowerCase() === email && u.active
+      );
+      if (!matched) {
+        return {
+          ok: false,
+          error: 'Email not found in the authorized access list.',
+        };
+      }
+      setLocalRecoveryEmail(email);
+      setPasswordRecoveryMode(true);
+      return {
+        ok: true,
+        localRecovery: true,
+        message: `Preview Mode: Reset verified for ${email}. Set your new password below.`,
+      };
+    },
+    [authorizedUsers, checkSupabaseEmailAuthorized]
+  );
+
+  const updateUserPassword = useCallback(
+    async (newPassword: string) => {
+      if (!newPassword || newPassword.length < 8) {
+        return { ok: false, error: 'New password must be at least 8 characters long.' };
+      }
+
+      if (supabase) {
+        const { error } = await supabase.auth.updateUser({ password: newPassword });
+        if (error) return { ok: false, error: error.message };
+        clearPasswordRecoveryMode();
+        await syncSupabaseSession();
+        return { ok: true, role: session?.role };
+      }
+
+      // Local Preview Mode
+      const targetEmail = (session?.email || localRecoveryEmail).trim().toLowerCase();
+      if (!targetEmail) {
+        return { ok: false, error: 'No active account found to update password.' };
+      }
+      saveLocalPassword(targetEmail, newPassword);
+      const matched = authorizedUsers.find(
+        (u) => u.email.toLowerCase() === targetEmail && u.active
+      );
+      clearPasswordRecoveryMode();
+      if (matched && !session) {
+        const nextSession: AuthSession = {
+          email: matched.email,
+          fullName: matched.fullName || matched.email,
+          role: matched.role,
+          allowedEventIds: matched.allowedEventIds || [],
+          isSupabaseAuth: false,
+        };
+        setSession(nextSession);
+        localStorage.setItem(LOCAL_SESSION_KEY, JSON.stringify(nextSession));
+        return { ok: true, role: matched.role };
+      }
+      return { ok: true, role: session?.role || matched?.role };
+    },
+    [authorizedUsers, clearPasswordRecoveryMode, localRecoveryEmail, session, syncSupabaseSession]
   );
 
   const sendMagicLink = useCallback(async (emailRaw: string) => {
@@ -823,9 +1126,10 @@ export const EventProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     if (supabase) {
       await supabase.auth.signOut();
     }
+    clearPasswordRecoveryMode();
     localStorage.removeItem(LOCAL_SESSION_KEY);
     setSession(null);
-  }, []);
+  }, [clearPasswordRecoveryMode]);
 
   // ==================== MULTI-EVENT MANAGEMENT (CONTROL ADMIN ONLY) ====================
   const persistEventToSupabase = useCallback(async (ev: EventItem) => {
@@ -2077,11 +2381,16 @@ export const EventProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     registrations,
     scanLogs,
     session,
+    passwordRecoveryMode,
+    clearPasswordRecoveryMode,
     audioMuted,
     toast,
     showToast,
     toggleAudioMute,
     loginWithEmail,
+    createUserPassword,
+    sendPasswordReset,
+    updateUserPassword,
     sendMagicLink,
     logout,
     updateSettings,
